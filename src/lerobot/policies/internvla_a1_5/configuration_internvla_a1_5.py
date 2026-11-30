@@ -400,7 +400,11 @@ class InternVLAA15Config(PreTrainedConfig):
 
     inference_action_type: str = "fm"  # "fm" for flow matching, "fast" for fast-token supervision
     inference_backend: str = "standard"  # "standard", "optimized", or "flashrt"
-    flashrt_w8a16_action_expert: bool = True  # Use SM87 W8A16 weight-only INT8 skinny GEMM on Action Expert
+    flashrt_precision_tier: str = "int8_balanced"  # "bf16" or "int8_balanced" (VLM FFN + ViT + Act dynamic INT8)
+    flashrt_w8a16_action_expert: bool = True  # Fallback SM87 W8A16 skinny GEMM when action INT8 is disabled
+    flashrt_int8_vit: bool | None = None  # None => follow flashrt_precision_tier
+    flashrt_int8_vlm_ffn: bool | None = None  # None => follow flashrt_precision_tier
+    flashrt_int8_action_expert: bool | None = None  # None => follow flashrt_precision_tier
     flashrt_use_cuda_graph: bool = True  # Capture full ViT+VLM+LT and 10-step Denoise CUDA Graphs
 
     # Use SDPA (scaled_dot_product_attention) instead of eager attention in training

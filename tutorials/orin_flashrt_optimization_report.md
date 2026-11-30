@@ -1,138 +1,123 @@
-# InternVLA-A1.5 + VLASH Jetson AGX Orin 推理性能优化报告
+# InternVLA-A1.5 + VLASH Jetson AGX Orin 推理性能优化报告（FlashRT v2）
 
-本报告记录 **InternVLA-A1.5 + VLASH**（3B 参数：ViT 331.4M + Qwen3.5-2B VLM 1373.3M + Action Expert 460.4M）在 **Jetson AGX Orin 64GB（SM 8.7）** 上的推理瓶颈分析、分步优化思路、仓库架构改动以及实测延迟与精度验证结果。
+本报告记录 **InternVLA-A1.5 + VLASH**（ViT 331.4M + Qwen3.5-2B VLM 1373.3M + Action Expert 460.4M）在 **Jetson AGX Orin 64GB（SM 8.7）** 上从原版 PyTorch 到 **FlashRT v1 (`274 ms`)** 再到 **FlashRT v2 (`192 ms` / 真机带载端到端 `204.6 ms`)** 的全链路深度优化思路、真实微调权重精度验证、架构修复与真机部署方案。
 
-最终在 **3 路相机 `224×224`、`chunk_size=30`、10 步流匹配去噪** 的完整闭环条件下，将单次 Orin 推理延迟从原版 **16,297.8 ms**（基线修复后 **1,792.8 ms**）压降至 **265–274 ms**（5 步去噪 **212.3 ms**），余弦相似度保持 **`0.999885`**，成功突破 `< 300 ms` 目标并优于 Pi0.5 的 340 ms 表现。
-
----
-
-## 1. 硬件环境与测试基准
-
-- **目标平台**：Jetson AGX Orin 64GB（L4T `5.10.216-tegra` aarch64，12 核 ARM CPU，16 SMs，`MAXN` 模式，GPU 锁频 `1300.5 MHz`）。
-- **运行栈**：Python 3.11 + CUDA 11.8 + Orin 编译版 PyTorch `2.4.0a0`（BF16 支持，无 cuDNN、无 FlashAttention、无 CPU LAPACK）+ `transformers==5.2.0` + `FlashRT` SM87 算子库 + 自研融合扩展 `internvla_orin_ops`。
-- **统一测试配置**：[`tools/parcel_flip/benchmark_orin_latency.py`](../tools/parcel_flip/benchmark_orin_latency.py)，`--num-views 3 --chunk-size 30 --num-inference-steps 10 --fps 30.0`，`action_loss_only=True`（推理阶段剔除 WAN2.2 视频分支）。
+在 **3 路相机、`256×256`（256 patches/视角）、`chunk_size=30`、10 步流匹配去噪** 的真实微调权重（`dynamic_rigid_internvla_a15_vlash_12500`）条件下：
+- **纯模型延迟**从原版 **16,297.8 ms**（基线修复 **1,792.8 ms** / FlashRT v1 **274.1 ms**）压降至 **`bf16` 无损档 `223.3 ms`**、**`int8_balanced` 均衡极限档 `192.3 ms`（`5.20 Hz`，8 步 `175.2 ms`，6 步 `157.0 ms`）**，多样本最低余弦相似度 **`min_cos = 0.999678`**（`>= 0.9995` 精度红线）；
+- **真机 Galbot G1 实时采图 + 关节读取 + GPU 图像预处理 + 10 步推理端到端**实测 **`204.6 ms`（P50 `205.3 ms`，`4.89 Hz`）**，比同机 Pi0.5 `int8_full` 负载端到端（`257.5 ms`）快 **`52 ms`**。
 
 ---
 
-## 2. 核心瓶颈诊断
+## 1. 硬件环境与运行栈
 
-对原版 `InternVLAA15Optimized` 在 Orin 上做逐模块剖析，定位出六大核心瓶颈：
-
-1. **无 cuDNN 下的 `Conv3d` 灾难性回退（13.2 s）**：`Qwen3_5VisionPatchEmbed` 使用无偏置、步长等于核大小的 `nn.Conv3d`，在无 cuDNN 的 Orin PyTorch 上退化为极慢实现，单这一层耗时 `13,218 ms`。
-2. **Gated DeltaNet (GDN) 的 63 步串行 Python 循环**：`torch_chunk_gated_delta_rule` 内部存在 63 次顺序矩阵迭代，且无 `flash-linear-attention` / `causal-conv1d` 扩展时回退到大量碎小 PyTorch 算子，launch 与 DRAM 访存开销巨大。
-3. **Action Expert 每步重复计算 50 个 Learnable Tokens**：流匹配 10 步去噪中，前 50 个可学习 token 不依赖加噪动作或时间步，却在每步都重复前向（每步 `80 tokens = 50 LT + 30 Action`，10 步共多算 500 tokens）。
-4. **Orin 内存带宽受限与 GEMM 维度未对齐**：
-   - Action Expert（`M=30`）属于典型 skinny GEMM，BF16 权重读取受限于 Orin 统一内存带宽；
-   - 默认 VLM 前缀长度 `L=416` 不是 128 的整数倍，触发 cuBLAS 慢速 tile 回退，仅 VLM MLP 就多消耗 `42.6 ms`（`95.9 ms` vs `L=384` 的 `53.3 ms`）。
-5. **逐元素胶水算子过多**：`SiLU*Mul`、`QKVZ` 切分、GDN WY 预处理、`RMSNorm + RoPE + KV 写入`、ViT `Residual + LayerNorm` / `GELU` 等分散为数百个小 CUDA kernel，造成大量 HBM 读写往返。
-6. **高 CPU 调度抖动与环境陷阱**：ARM CPU 发射 Python/PyTorch 算子延迟高；此外原版 `torch.zeros(...).to(value)` 破坏 CUDA Graph 捕获，`resize_token_embeddings` 默认协方差初始化在 ARM CPU 上耗时 20 分钟且触发无 LAPACK 崩溃。
+- **目标平台**：Jetson AGX Orin 64GB（L4T `5.10.216-tegra` aarch64，12 核 ARM CPU，16 SMs，`MAXN` 模式，GPU `1300.5 MHz`）。
+- **独立隔离运行时**：Python 3.11 + CUDA 11.8 + Orin PyTorch `2.4.0a0` + OpenCV 5.0 + 修复版 `transformers==5.2.0` + `FlashRT` SM87 算子库（`flash_rt_kernels.so` + 自编译精简 `hd=64;256` `flash_rt_fa2.so`）+ 自研 `internvla_orin_ops.so` v2。**与宿主机 Pi0.5 `flash_pyrt311` 环境彻底解耦，零侵入改动。**
+- **验证权重**：真实真机微调权重 `dynamic_rigid_internvla_a15_vlash_12500`（Galbot G1 双臂 16 维 delta-arm / abs-gripper 0~100%，`chunk=30`，`vlash_delay=4..12`）。
 
 ---
 
-## 3. 优化思路与分步演进
+## 2. 全链路演进与实测性能汇总
 
-围绕 **"消除框架回退 → 减少冗余计算 → 替换核心重算子为 SM87 定制内核 → 权重量化降带宽 → 融合胶水算子与维度对齐 → 全链路静态图化"** 六个阶段推进：
-
-| 阶段 | 核心优化动作 | 10 步 Mean / P50 | 10 步 P99 | 5 步 Mean | vs `standard` 余弦相似度 |
-|---|---|---:|---:|---:|---:|
-| 0. 原版开箱 | 原始 `optimized` 后端（无 cuDNN `Conv3d`） | `16,297.8 ms` | — | — | `1.0000` |
-| 1. 基线修复 | `PatchEmbed` `Conv3d → F.linear`（`13,218 ms → 0.19 ms`） | `1,792.8 ms` / `1,792.7 ms` | `1,807.0 ms` | `1,283.7 ms` | `1.0000` |
-| 2. 纯 PyTorch 数学加速 | 开启 TF32 + GDN 6 步幂零倍增向量化 + Action Expert BF16 | `833.6 ms` | — | `643.2 ms` | `0.9999+` |
-| 3. FlashRT v1 引擎 | FlashRT WY GDN + FA2 + `causal_conv1d` + 50-LT 状态缓存 + W8A16 + 双 CUDA Graph（`L=416`） | `374.5 ms` | — | — | `0.999881` |
-| 4. FlashRT v2 极限优化 | 自研 `internvla_orin_ops` 8 个 SM87 融合算子 + VLM 128 对齐分桶（`L=384`） | **`274.1 ms` / `274.5 ms`** (`3.64 Hz`) | **`282.6 ms`** | **`212.3 ms`** (`P99 218.2 ms`) | **`0.999885`** (`5步: 0.999767`) |
-| 5. 便携包洁净实测 | 脱离宿主机环境（`env -i`）运行自包含部署包 | **`265.0 ms` / `265.2 ms`** (`3.77 Hz`) | **`267.7 ms`** | — | 同引擎零差异 |
-
----
-
-## 4. 关键技术实现与仓库改动清单
-
-### 4.1 通用训练/推理架构修复
-
-- **[`src/lerobot/policies/internvla_a1_5/transformers_replace/models/qwen3_5/modeling_qwen3_5.py`](../src/lerobot/policies/internvla_a1_5/transformers_replace/models/qwen3_5/modeling_qwen3_5.py)**：
-  - `Qwen3_5VisionPatchEmbed.forward` 用数学等价的 `F.linear` 替代 `nn.Conv3d`；
-  - `torch_chunk_gated_delta_rule` 用 6 步精确幂零倍增 $(I+A)(I+A^2)\cdots(I+A^{32})$ 替代 63 步串行循环（验证 `max_abs_diff = 5.82e-11`）；
-  - 修复 3 处 `torch.zeros(...).to(value)` 为 `torch.zeros(..., device=..., dtype=...)`，解除 CUDA Graph 捕获阻塞。
-- **[`src/lerobot/policies/internvla_a1_5/action_tokens.py`](../src/lerobot/policies/internvla_a1_5/action_tokens.py)**：
-  - `model.resize_token_embeddings(target_size, mean_resizing=False)`，跳过冗余 CPU 协方差计算（新行紧接着由 `_init_new_rows` 覆写），消除启动卡死与 LAPACK 报错。
-- **[`src/lerobot/policies/internvla_a1_5/modeling_internvla_a1_5.py`](../src/lerobot/policies/internvla_a1_5/modeling_internvla_a1_5.py)** 与 **[`configuration_internvla_a1_5.py`](../src/lerobot/policies/internvla_a1_5/configuration_internvla_a1_5.py)**：
-  - 修复非 autocast 下 `denoise_step` / `denoise_step_full` 中 `suffix_embs` dtype 不一致问题；
-  - 正式注册 `inference_backend="flashrt"` 及 `flashrt_w8a16_action_expert`、`flashrt_use_cuda_graph` 参数。
-
-### 4.2 FlashRT SM87 极速引擎与自研融合算子
-
-- **[`src/lerobot/policies/internvla_a1_5/modeling_internvla_a1_5_flashrt.py`](../src/lerobot/policies/internvla_a1_5/modeling_internvla_a1_5_flashrt.py)**（`InternVLAA15FlashRT`）：
-  1. **ViT 批处理 + 静态位置/RoPE 缓存**：3 路图像合并 batch，缓存 2D 位置编码与 RoPE，融合 `Residual+LayerNorm`、`QKV+RoPE+Transpose` 与 `GELU`；
-  2. **VLM 128 对齐动态分桶**：根据 `valid_len` 自动向上取整到 128 的倍数（常规 3 视角输入 `valid_len <= 384 → L=384`），彻底规避 `L=416` 的 cuBLAS tile 劣化并减少 1 个 GDN WY chunk；
-  3. **核心算子全面替换为 FlashRT SM87 内核**：
-     - 线性注意力层（18 层）：合并 `QKVZBA` 投影 + FlashRT `causal_conv1d_qwen36_bf16` + 5 阶段 `cublaslt_packed` WY GDN（注意：SM87 上 FlashRT `mma_fla` 输出核在 `H=16` 时数值异常，务必走 `cublaslt_packed` 路径，实测 `out_cos = 0.99992–0.99997`）；
-     - 全注意力层（6 层，`head_dim=256`）：合并 `QKV` 投影 + FlashRT FA2 `fwd_bf16_causal`（VLM）与 `fwd_bf16_seqused`（Action Expert，零 4D mask，按精确 `valid_len` 截断）；
-     - MLP 层：合并 `Gate+Up` 投影，减少 GEMM 启动次数。
-  4. **50-Learnable-Token 数学等价状态缓存**：将 50 个前缀不变的可学习 token 移至 VLM 之后执行一次，缓存其 KV Cache、Conv1d 状态与 GDN 隐状态；10 步去噪每步仅运行 30 个动作 token（序列长度 `80 → 30`，单 chunk 完成 GDN）；
-  5. **Action Expert W8A16 仅权重量化**：采用 FlashRT `w8a16_skinny_gemm`（权重量化为 INT8 + per-channel scale，激活维持 BF16），减半权重访存带宽同时避免 W8A8 带来的 VLA 精度崩塌；
-  6. **全链路双 CUDA Graph**：
-     - **Graph 1**：`ViT + VLM 24L + 50-LT` 前缀编码；
-     - **Graph 2**：完整 $N$ 步去噪循环（含预计算正弦时间步嵌入与状态回滚），将每步调度开销压至近零。
-
-- **[`src/lerobot/policies/internvla_a1_5/csrc/internvla_orin_ops.cu`](../src/lerobot/policies/internvla_a1_5/csrc/internvla_orin_ops.cu)**（编译产物 `internvla_orin_ops.cpython-311-aarch64-linux-gnu.so`）：
-  - 使用 `nvcc -O3 --use_fast_math -std=c++17 -arch=sm_87` 直接基于 CUDA + pybind11 原始设备指针编译，**零 PyTorch C++ ABI 耦合**；
-  - 提供 8 个融合算子：`silu_mul_split_bf16`、`split_qkvz_bf16`、`gdn_prep_wy_bf16`、`qkv_split_norm_rope_kvwrite_bf16`、`attn_gate_sigmoid_from_qkv_bf16`、`residual_add_layernorm_bf16`、`vit_qkv_rope_transpose_d64_bf16`、`gelu_tanh_inplace_bf16`。
+| 阶段 | 核心优化动作 | 10 步 Mean / P50 | 吞吐率 | 精度（vs `standard`） |
+|---|---|---:|---:|---:|
+| 0. 原版开箱 | 原始 `optimized`（无 cuDNN `Conv3d` 回退） | `16,297.8 ms` | `0.06 Hz` | `1.0000` |
+| 1. 基线修复 | `PatchEmbed` `Conv3d → F.linear`（`13,218 ms → 0.19 ms`） | `1,792.8 ms` | `0.56 Hz` | `1.0000` |
+| 2. 纯 PyTorch 向量化 | TF32 + GDN 三角逆向量化 + Action Expert BF16 | `833.6 ms` | `1.20 Hz` | `0.9999+` |
+| 3. FlashRT v1 引擎 | FlashRT WY GDN + `hd=256` FA2 + 50-LT 缓存 + W8A16 + `L=384` 分桶 + 双 CUDA Graph | `274.1 ms` / `274.5 ms` | `3.64 Hz` | `0.999885`（基座权重） |
+| 4. **FlashRT v2 `bf16` 无损档** | 精简 `hd=64` ViT FA2 + 两阶段+BMM 只读态 GDN + 寄存器滑窗 Strided Conv1d + `int4` 融合算子 + `cuBLASLt BF16` | **`223.3 ms` / `223.7 ms`** | **`4.47 Hz`** | **`min_cos = 0.999781`**（12500 3 样本） |
+| 5. **FlashRT v2 `int8_balanced`（推荐）** | 在 v2 基础上启用 ViT + VLM Gate/Up + Action Expert 分形态 CUTLASS INT8（VLM QKV/GDN/Down 严格守 BF16） | **`192.3 ms` / `192.5 ms`** | **`5.20 Hz`** | **`min_cos = 0.999678`**（12500 3 样本） |
+| 5b. FlashRT v2 `int8_balanced`（8 步） | `--num-inference-steps 8` | **`175.2 ms` / `175.0 ms`** | **`5.72 Hz`** | **`min_cos = 0.999628`** |
+| 5c. FlashRT v2 `int8_balanced`（6 步） | `--num-inference-steps 6` | **`157.0 ms` / `157.2 ms`** | **`6.36 Hz`** | `min_cos = 0.999246` |
+| 6. **洁净便携包实测（`env -i`）** | 脱离宿主机环境加载 `12500` 权重 + 30 MB 轻量分词器（无 4 GB 基座 VLM） | **`197.2 ms` / `197.3 ms`**（P99 `199.4 ms`） | **`5.07 Hz`** | **`cos = 0.999840`**（`MAE=0.00488`） |
+| 7. **真机 Galbot G1 只读探针** | 真实 3 路相机采图+读关节（`6.2 ms`）+ GPU BGR 预处理（`0.03 ms`）+ FlashRT v2 10 步 | **纯推理 `199.5 ms` / 端到端 `204.6 ms`**（P50 `205.3 ms`） | **`4.89 Hz`** | 首步输出全有限、物理量纲正常 |
 
 ---
 
-## 5. 精度校验、鲁棒性与 VLASH 配置结论
+## 3. FlashRT v2 深度优化核心突破（从 `274 ms` 压至 `192 ms`）
 
-1. **数值一致性（vs `standard` PyTorch）**：
-   - `steps=10`：`cos = 0.999885`，`mean_abs_diff = 0.01251`，`max_abs_diff = 0.04907`；
-   - `steps=5`：`cos = 0.999767`，`mean_abs_diff = 0.01813`，`max_abs_diff = 0.09085`。
-2. **动态提示词长度压测**：
-   - `valid_len=373`（`cos=0.999880`，命中 `L=384` 图）→ `valid_len=377`（`cos=0.999876`，零重捕获复用 `L=384` 图）→ `valid_len=389`（`cos=0.999887`，自动分桶 `L=512` 图）。
-3. **VLASH 延迟超参确认（[`configs/parcel_flip/internvla_a15_vlash_conveyor_delta_3cam.yaml`](../configs/parcel_flip/internvla_a15_vlash_conveyor_delta_3cam.yaml)）**：
-   - 空闲 Orin 实测 `265–274 ms @ 10步`（30 Hz 下约 `8–9` 步）或 `212 ms @ 5步`（约 `6–7` 步）；
-   - 参考同机 Pi0.5 实测经验，真机同时运行控制/相机 SDK 会引入 `+75–85 ms` DRAM 带宽争用，预计真机闭环单次推理约 `280–360 ms`（`9–11` 步）；
-   - 因此训练配置保留 **`vlash_max_delay_steps: 12`**（对应 `400 ms @ 30 Hz`）与 `wan_video_span_steps: 42` 是当前最稳妥的区间，既覆盖真机抖动余量，又无需放大预测跨度。
+基于对官方 `FlashRT` 仓库的算子调研与真实 `12500` 权重逐模块 Profile，v2 在 6 个层面实现了决定性提速：
+
+### 3.1 修复真实微调权重上的 Qwen3.5 GDN `NaN` 数值溢出（Phase 0）
+- **根因**：此前 6 步幂零倍增 $(I+A)(I+A^2)\cdots(I+A^{32})$ 在真实微调权重（视觉相邻 token 键高度对齐，下三角严格主对角外元素接近 $-1$）上产生 $A^{32}$ 浮点溢出，导致 `standard` 路径在 VLM 第 8 层即出现 `NaN`。
+- **修复**：在 [`modeling_qwen3_5.py`](../src/lerobot/policies/internvla_a1_5/transformers_replace/models/qwen3_5/modeling_qwen3_5.py) 替换为 **5 步块 Schur 补求逆**（2→4→8→16→32→64），全对齐极端输入下残差 `|(I-A)@inv - I|_max = 2.96e-7`，零 LAPACK 依赖且完美兼容 CUDA Graph。
+
+### 3.2 自编译精简 SM87 `flash_rt_fa2`（`hd=64;256`, `bf16`）加速 ViT（Phase 1）
+- 原版 `flash_rt_fa2` 仅含 `hd=256`，导致 ViT 24 层 `hd=64` 回退至 PyTorch Math SDPA（耗时 `10.02 ms`）。
+- 仅编译 SM87 `hd=64` 与 `hd=256` 两个 BF16 模板（产物体积仅 `6.7 MB`），搭配零转置 BSHD 融合算子 `vit_qkv_rope_bshd_d64_bf16`，ViT 24 层 Attention 从 `10.02 ms` 降至 **`1.14 ms`（`9.4×` 加速，`cos=0.999986`）**。
+
+### 3.3 全面重写 Action Expert GDN 与 Conv1d 算子（Phase 2）
+- **两阶段零溢出 + Tensor Core BMM 只读态 GDN**（`gdn_ro_stage1_d128_bf16` + `torch.bmm` + `gdn_ro_stage2_gated_d128_bf16`）：
+  - 针对 10 步去噪中 50-LT 隐状态只读复用特性，消除每步 18 层的 `state.clone()`、5 阶段 WY 展开与独立门控 RMSNorm；
+  - 采用 256 线程 warp-per-row 零寄存器溢出排布，将 18 层 × 10 步 GDN 总耗时从 **`48.14 ms` + 状态拷贝 + 门控归一化 压降至 `18.74 ms`**（`cos=0.999988`）。
+- **寄存器滑窗 Strided Conv1d+SiLU**（`causal_conv1d_strided_bf16`）与 **Strided 门控归一化**（`rms_norm_gated_silu_strided_z_bf16`）：
+  - 直接按步长读取合并后的 `QKVZBA` 缓冲，彻底消除全网 `split_qkvz` 内存拷贝；Action Expert 180 次 Conv1d 从 `13.46 ms` 降至 **`1.49 ms`（`9×` 加速）**，VLM 18 层从 `6.06 ms` 降至 **`1.53 ms`**。
+- **`int4` 向量化单遍归约与量化融合**：`residual_add_layernorm{_int8_rowwise}_bf16`、`gelu_tanh_int8_rowwise_bf16`、`silu_mul_split_bf16`，全部合并进 [`csrc/internvla_orin_ops.cu`](../src/lerobot/policies/internvla_a1_5/csrc/internvla_orin_ops.cu)。
+
+### 3.4 实证驱动的 Orin SM87 混合精度量化甜点（`int8_balanced`, Phase 3）
+在真实 `12500` 权重上进行 5 组消融实测，明确了 Orin SM87 的精度-延迟边界：
+- **通过（`min_cos = 0.999678 >= 0.9995`，`192.3 ms`）**：
+  - **ViT 24L**：全层 CUTLASS INT8 W8A8；
+  - **VLM 24L**：仅 MLP `gate_up_proj` 启用 INT8，**`down_proj`、QKV、GDN、O 投影严格保留 `cuBLASLt BF16`**（消融证实 Qwen3.5 SwiGLU 激活存在尖峰，量化 `down_proj` 会将 `min_cos` 拉低至 `0.99877`）；
+  - **Action Expert 24L × 10 步**：按矩阵形状分档派发 CUTLASS INT8（`128×128` tile 用于 QKVZ/MLP Down，`64×128` tile 用于 FullQKV/MLP GU/GDN Out/FullO），相比 v1 `w8a16_skinny_gemm` 更快且精度更高（相比之下 W4A16-g128 会使物理 MAE 恶化 `14×`、`cos=0.99686`，已否决）。
+- **双 CUDA Graph vs 单 CUDA Graph 实证**：实测 Graph 1 与 Graph 2 之间仅隔 `0.001 ms`（`1 μs`），强行合并单图反而因统一上下文略慢 `2.6 ms`；保留双图既无损延迟，又天然支持 `--num-steps {10, 8, 6}` 动态切换。
+
+### 3.5 GPU 端原生图像预处理 + 零 4 GB 基座依赖极速启动
+- **GPU 预处理算子**（`preprocess_rgb_letterbox_patchify_bf16`）：直接接收相机原始 `uint8 BGR/RGB` 帧，在 GPU 单内核内完成 `resize_with_pad`（对齐 Qwen3.5 `256×256` / `16×16=256 patches`）+ 归一化 + Patch 重排，3 路 `640×480` 仅耗时 **`0.029 ms`**（`cos=0.999943` vs CPU `Qwen3VLProcessor`）；搭配纯文本位精确分词缓存，真机采图+读关节总耗时仅 **`6.2 ms`**。
+- **免 4 GB 基座 VLM 极速加载**：在 [`modeling_internvla_a1_5.py`](../src/lerobot/policies/internvla_a1_5/modeling_internvla_a1_5.py) 新增配置建图分支（`no_init_weights()` + 显式 `tie_weights()` 保护 `embed_tokens <-> lm_head` 共享权重），部署仅需 `30 MB` 轻量分词器目录即可加载微调权重，Orin 模型启动耗时从 `125 s` 缩短至 **`24.5–31.1 s`**。
 
 ---
 
-## 6. 复现与同型号 Orin 开箱即用部署
+## 4. 真机 Galbot G1 端到端部署指南（VLASH 零丢帧直切）
 
-### 6.1 便携部署压缩包
+已在 `/home/galbot/jiangxirui/deploy` 完成完整适配（自动路由 InternVLA / Pi0.5，零修改 `flash_pyrt311`），关键安全对齐：
+- **双臂顺序自动对称重排**：Galbot SDK 为 `[右臂(7), 右爪(%), 左臂(7), 左爪(%)]`，InternVLA 训练数据为 `[左臂(7), 左爪(%), 右臂(7), 右爪(%)]`，由 `deploy/local/g1_internvla_adapter.py` 在边界统一转换，并保持 `delta-arm (rad) + abs-gripper (0~100%)` 与全部包络/急停/限幅护栏兼容。
+- **VLASH 真机异步调度**：闭环控制（`run_g1_loop_traj.py`）自动关闭 `skip_frames`、`ref_offset`、`entry_match` 与滞后 `seam_overlap_alpha`，根据稳态推理耗时动态计算 `delay_steps`（`~6` 步 @ `30 Hz`）并从当前活跃轨迹前推未来条件状态 $s_{t+\Delta}$，新块落地直接从 `index=0` 接管。
 
-已同步构建最小化、可重定位的 Orin 运行时压缩包（`internvla_a15_vlash_orin_flashrt_bundle.tar.gz`，压缩后 `1.3 GB`，解压 `2.8 GB`），包含 Python 3.11、82 个必需 CUDA/系统运行库、Orin PyTorch 2.4、已打补丁的 `transformers==5.2.0`、精简 `flash_rt`（`flash_rt_kernels.so` + `flash_rt_fa2.so`）、预编译 `internvla_orin_ops.so` 及完整代码仓库。在 `env -i PATH=/usr/bin:/bin HOME=/tmp` 洁净环境下已完成零外部路径泄漏验证与 `265.0 ms` 端到端实测。
+### 常用命令
 
-在新机器解压后执行：
+```bash
+cd /home/galbot/jiangxirui/deploy
+
+# 1. 真机只读推理探针（真实采图 + 读关节 + FlashRT v2 测速，绝不驱动机械臂）
+./run_internvla.sh local/run_g1_inference.py \
+    /home/galbot/jiangxirui/ckpts/dynamic_rigid_internvla_a15_vlash_12500 \
+    --prompt "Flip the parcel so the label faces up" \
+    --tier int8_balanced --num-steps 10 --rounds 10 --hold 10
+
+# 2. VLASH 闭环干跑演练（不加 --exec，安全验证前推状态与包络检查）
+./run_internvla.sh local/run_g1_loop_traj.py \
+    /home/galbot/jiangxirui/ckpts/dynamic_rigid_internvla_a15_vlash_12500 \
+    --prompt "Flip the parcel so the label faces up" \
+    --tier int8_balanced --num-steps 10
+
+# 3. VLASH 真机闭环执行（先复位起始位姿并需人工回车确认；亦可通过 ./run.sh 自动路由）
+./run_internvla.sh local/run_g1_loop_traj.py \
+    /home/galbot/jiangxirui/ckpts/dynamic_rigid_internvla_a15_vlash_12500 \
+    --prompt "Flip the parcel so the label faces up" \
+    --tier int8_balanced --num-steps 10 --exec
+```
+
+---
+
+## 5. 便携压缩包与跨机开箱即用
+
+已构建并通过 `env -i PATH=/usr/bin:/bin HOME=/tmp` 洁净实测的 Orin 便携部署包：
+- **路径**：`/home/galbot/jiangxirui/internvla_a15_vlash_orin_flashrt_bundle.tar.gz`（压缩后 `1.4 GB`，解压 `2.8 GB`）
+- **内容**：Python 3.11 + 82 个必需 CUDA/系统运行库 + Orin PyTorch 2.4 + OpenCV 5.0 + 修复版 `transformers==5.2.0` + `flash_rt_kernels.so` + 自编译精简 `hd=64;256` `flash_rt_fa2.so` + `internvla_orin_ops.so` v2 + `30 MB` Qwen3.5 分词器 + 完整 `InternVLA-A1.5-VLASH` 代码。
+
+在任意同型号 Orin 机器人解压即可运行：
 
 ```bash
 tar -xzf internvla_a15_vlash_orin_flashrt_bundle.tar.gz
 cd internvla_a15_vlash_orin_flashrt_bundle
 
-# 1. 一键环境与 SM87 算子自检
+# 一键环境与全部 SM87 v2 算子自检
 ./run.sh verify_orin_env.py
 
-# 2. 端到端延迟与数值一致性实测（默认自动使用 flashrt 后端）
+# 使用真实微调权重实测延迟与精度（无需 4 GB 基座 VLM）
 ./run.sh InternVLA-A1.5-VLASH/tools/parcel_flip/benchmark_orin_latency.py \
-    --ckpt-path /path/to/InternVLA-A1.5-ckpt \
-    --vlm-path /path/to/Qwen3.5-2B \
-    --backend flashrt --verify-parity \
+    --ckpt-path /path/to/dynamic_rigid_internvla_a15_vlash_12500 \
+    --vlm-path ./qwen35_tokenizer \
+    --backend flashrt --tier int8_balanced --verify-parity \
     --num-views 3 --chunk-size 30 --num-inference-steps 10 --fps 30.0
 ```
-
-### 6.2 在异步策略代码中启用 FlashRT
-
-[`tools/parcel_flip/vlash_async_policy.py`](../tools/parcel_flip/vlash_async_policy.py) 已内置 `flashrt` 后端支持：
-
-```python
-from tools.parcel_flip.vlash_async_policy import VLASHAsyncInternVLAPolicy
-
-runner = VLASHAsyncInternVLAPolicy.from_checkpoint(
-    ckpt_dir="/path/to/finetuned_ckpt",
-    vlm_model_path="/path/to/Qwen3.5-2B",
-    device="cuda",
-    inference_backend="flashrt",
-    w8a16_action_expert=True,
-    use_cuda_graph=True,
-    fps=30.0,
-    auto_warmup=True,
-)
-```
-
-> 真机闭环建议：上机运行前开启 `sudo nvpmodel -m 0 && sudo jetson_clocks`，并在桌面/传送带定点操作场景挂起导航栈，以尽量降低 Orin DRAM 带宽争用。

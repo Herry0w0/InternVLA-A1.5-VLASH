@@ -368,8 +368,40 @@ class InternVLAA15WithExpertModel(nn.Module):
     ):
         super().__init__()
 
+        vlm_dir = Path(vlm_model_name_or_path)
+        has_local_weights = vlm_dir.is_dir() and any(
+            (vlm_dir / fn).is_file()
+            for fn in (
+                "model.safetensors",
+                "model.safetensors.index.json",
+                "pytorch_model.bin",
+                "pytorch_model.bin.index.json",
+            )
+        )
+        config_only_deploy = (
+            vlm_dir.is_dir() and not has_local_weights and (vlm_dir / "config.json").is_file()
+        )
+        _no_init_ctx = contextlib.nullcontext
+        if config_only_deploy:
+            try:
+                from transformers.initialization import no_init_weights as _no_init_ctx
+            except ImportError:
+                try:
+                    from transformers.modeling_utils import no_init_weights as _no_init_ctx
+                except ImportError:
+                    _no_init_ctx = contextlib.nullcontext
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.qwen3_5 = Qwen3_5ForConditionalGeneration.from_pretrained(vlm_model_name_or_path)
+            if config_only_deploy:
+                # 部署模式：仅含 config.json + tokenizer 文件时直接按配置建图（跳过 2B 参数随机正态初始化），
+                # 随后由 finetuned checkpoint 的 model.safetensors 全量覆盖权重，避免携带 4GB 基座权重并大幅缩短启动时间。
+                vlm_cfg = Qwen3_5Config.from_pretrained(vlm_model_name_or_path)
+                with _no_init_ctx():
+                    self.qwen3_5 = Qwen3_5ForConditionalGeneration(vlm_cfg)
+                # no_init_weights() 会跳过 post_init() 中的 tie_weights()，必须显式绑定
+                # lm_head.weight <-> embed_tokens.weight，确保 safetensors 加载时完整覆盖词嵌入！
+                self.qwen3_5.tie_weights()
+            else:
+                self.qwen3_5 = Qwen3_5ForConditionalGeneration.from_pretrained(vlm_model_name_or_path)
             tokenizer = Qwen3_5Tokenizer.from_pretrained(vlm_model_name_or_path)
             ensure_qwen35_action_tokens(tokenizer, self.qwen3_5)
 
@@ -406,7 +438,8 @@ class InternVLAA15WithExpertModel(nn.Module):
         action_expert_config_hf.linear_num_key_heads = vlm_text_config.linear_num_key_heads
         action_expert_config_hf.linear_num_value_heads = vlm_text_config.linear_num_value_heads
 
-        self.action_expert = Qwen3_5TextModel(config=action_expert_config_hf)
+        with _no_init_ctx():
+            self.action_expert = Qwen3_5TextModel(config=action_expert_config_hf)
         self.action_expert.embed_tokens = None
 
         self.to_bfloat16_for_selected_params(precision)

@@ -33,7 +33,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--vlm-path", type=Path, default=Path("/mnt/data3/Qwen3.5-2B"))
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--backend", choices=["flashrt", "optimized", "standard"], default=_default_backend())
-    p.add_argument("--no-w8a16", action="store_true", help="Disable W8A16 Action Expert in flashrt backend (use pure BF16).")
+    p.add_argument("--tier", choices=["bf16", "int8_balanced"], default="int8_balanced",
+                   help="FlashRT precision tier: 'bf16' (pure BF16+W8A16) or 'int8_balanced' (VLM GU + ViT + Act INT8).")
+    p.add_argument("--no-w8a16", action="store_true", help="Disable W8A16 Action Expert in flashrt bf16 tier.")
     p.add_argument("--no-cuda-graph", action="store_true", help="Disable full-pipeline CUDA Graph in flashrt backend.")
     p.add_argument("--verify-parity", action="store_true", help="Compare output cosine similarity vs standard PyTorch backend.")
     p.add_argument("--num-views", type=int, default=3, help="Number of camera views (3 recommended for Orin).")
@@ -62,6 +64,7 @@ def main() -> None:
     cfg.num_inference_steps = int(args.num_inference_steps)
     cfg.action_loss_only = True
     cfg.inference_backend = args.backend
+    cfg.flashrt_precision_tier = args.tier
     cfg.flashrt_w8a16_action_expert = not args.no_w8a16
     cfg.flashrt_use_cuda_graph = not args.no_cuda_graph
     cfg.device = str(device)

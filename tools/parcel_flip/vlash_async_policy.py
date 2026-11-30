@@ -416,7 +416,9 @@ class VLASHAsyncInternVLAPolicy:
         *,
         vlm_model_path: str | None = None,
         device: str = "cuda",
-        inference_backend: str = "optimized",
+        inference_backend: str = "flashrt",
+        precision_tier: str = "int8_balanced",
+        num_inference_steps: int | None = None,
         w8a16_action_expert: bool = True,
         use_cuda_graph: bool = True,
         fps: float = 30.0,
@@ -443,9 +445,12 @@ class VLASHAsyncInternVLAPolicy:
         cfg = PreTrainedConfig.from_pretrained(ckpt_path)
         if vlm_model_path:
             cfg.vlm_model_name_or_path = vlm_model_path
+        if num_inference_steps is not None:
+            cfg.num_inference_steps = int(num_inference_steps)
         cfg.action_loss_only = True
         cfg.inference_backend = inference_backend
         if inference_backend == "flashrt":
+            cfg.flashrt_precision_tier = str(precision_tier)
             cfg.flashrt_w8a16_action_expert = bool(w8a16_action_expert)
             cfg.flashrt_use_cuda_graph = bool(use_cuda_graph)
         cfg.device = device
@@ -625,6 +630,57 @@ class VLASHAsyncInternVLAPolicy:
                 t = t / 255.0
         return resize_with_pad(t, target_hw, target_hw)
 
+    def _tokenize_prompt_fast_text_only(
+        self,
+        *,
+        num_views: int,
+        norm_state: torch.Tensor,
+        delay_steps: int,
+        task: str,
+        tokens_per_view: int = 64,
+    ) -> tuple[torch.Tensor, torch.Tensor, int, torch.Tensor, int, int]:
+        """Bit-exact text-only tokenization skipping CPU PIL/image_processor (~0.3 ms vs 14 ms)."""
+        from lerobot.transforms.constants import SYSTEM_MESSAGE
+        from lerobot.utils.constants import OBS_STATE
+
+        proc_fn = self.processor
+        state_str = proc_fn._encode_state({OBS_STATE: norm_state, "vlash_delay_steps": delay_steps})
+        user_text = f"Task: {task}; Control Mode: <{proc_fn.action_mode}>"
+        if proc_fn.vlash_condition_on_delay:
+            user_text += f"; Delay: {int(delay_steps)}"
+        if proc_fn.tokenize_state and state_str:
+            user_text += f"; {state_str}"
+        user_text += f"; Output: {proc_fn.eval_output_tag}"
+
+        user_content = [{"type": "image"} for _ in range(num_views)]
+        user_content.append({"type": "text", "text": user_text})
+        messages = [
+            {"role": "system", "content": SYSTEM_MESSAGE},
+            {"role": "user", "content": user_content},
+        ]
+        text_prompt = proc_fn.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
+        img_tok = getattr(proc_fn.processor, "image_token", "<|image_pad|>")
+        text_expanded = text_prompt.replace(img_tok, img_tok * tokens_per_view)
+
+        pad_len = proc_fn.eval_pad_length
+        tok_kwargs: dict[str, Any] = {"return_tensors": "pt", "truncation": True}
+        if pad_len is not None and pad_len > 0:
+            tok_kwargs["padding"] = "max_length"
+            tok_kwargs["max_length"] = pad_len
+        else:
+            tok_kwargs["padding"] = False
+            tok_kwargs["max_length"] = proc_fn.max_length
+        enc = proc_fn.processor.tokenizer([text_expanded], **tok_kwargs)
+        input_ids_cpu = enc.input_ids
+        attn_mask_cpu = enc.attention_mask.to(torch.bool)
+        valid_len = int(attn_mask_cpu[0].sum().item())
+        img_pos_cpu = (input_ids_cpu[0] == proc_fn.image_token_id).nonzero(as_tuple=True)[0]
+        img_first = int(img_pos_cpu[0].item()) if img_pos_cpu.numel() > 0 else -1
+        img_last = int(img_pos_cpu[-1].item()) if img_pos_cpu.numel() > 0 else -1
+        return input_ids_cpu, attn_mask_cpu, valid_len, img_pos_cpu, img_first, img_last
+
     def _run_inference_sync(
         self,
         images_rgb: dict[str, np.ndarray | torch.Tensor],
@@ -632,58 +688,109 @@ class VLASHAsyncInternVLAPolicy:
         delay_steps: int,
         task: str | None = None,
         prev_head_frame: torch.Tensor | None = None,
+        is_bgr: bool = False,
     ) -> tuple[np.ndarray, float]:
         from lerobot.utils.constants import OBS_IMAGES, OBS_STATE
 
-        head = self._to_chw_float_tensor(images_rgb["head_right"])
-        left = self._to_chw_float_tensor(images_rgb["left_arm"])
-        right = self._to_chw_float_tensor(images_rgb["right_arm"])
+        model = self.policy.model
+        use_gpu_fast = (
+            hasattr(model, "preprocess_views_gpu")
+            and not self.enable_head_history
+            and self.device.type == "cuda"
+            and all(
+                isinstance(images_rgb[k], np.ndarray) and images_rgb[k].dtype == np.uint8 and images_rgb[k].ndim == 3
+                for k in ("head_right", "left_arm", "right_arm")
+            )
+        )
 
-        sample: dict[str, Any] = {
-            f"{OBS_IMAGES}.image0": head,
-            f"{OBS_IMAGES}.image0_mask": True,
-            f"{OBS_IMAGES}.image1": left,
-            f"{OBS_IMAGES}.image1_mask": True,
-            f"{OBS_IMAGES}.image2": right,
-            f"{OBS_IMAGES}.image2_mask": True,
-            OBS_STATE: torch.from_numpy(np.asarray(future_state, dtype=np.float32)),
-            "task": task or self.default_task,
-            "vlash_delay_steps": torch.tensor(delay_steps, dtype=torch.long),
-        }
-        if self.enable_head_history:
-            if prev_head_frame is not None:
-                prev_head = prev_head_frame
-            else:
-                prev_head = self._head_history[0] if len(self._head_history) > 0 else head
-            sample[f"{OBS_IMAGES}.image3"] = prev_head
-            sample[f"{OBS_IMAGES}.image3_mask"] = True
-
-        sample = self.state_normalizer(sample)
-        sample = self.processor(sample)
-
-        inputs: dict[str, Any] = {}
-        for k, v in sample.items():
-            if not isinstance(v, torch.Tensor):
-                continue
-            if k in ("observation.pixel_values", "observation.image_grid_thw"):
-                inputs[k] = v.to(self.device)
-            elif v.dtype in (torch.int64, torch.int32, torch.bool):
-                inputs[k] = v.unsqueeze(0).to(self.device)
-            else:
-                inputs[k] = v.unsqueeze(0).to(device=self.device, dtype=self.dtype)
-
-        with self._infer_lock:
-            t0 = time.perf_counter()
-            if self.device.type == "cuda":
+        if use_gpu_fast:
+            raw_views = [images_rgb["head_right"], images_rgb["left_arm"], images_rgb["right_arm"]]
+            norm_sample = self.state_normalizer({OBS_STATE: torch.from_numpy(np.asarray(future_state, dtype=np.float32))})
+            norm_state = norm_sample[OBS_STATE]
+            state_t = norm_state.unsqueeze(0)
+            if state_t.shape[-1] < self.policy.config.max_state_dim:
+                state_t = torch.nn.functional.pad(state_t, (0, self.policy.config.max_state_dim - state_t.shape[-1]))
+            input_ids_cpu, attn_mask_cpu, valid_len, img_pos_cpu, img_first, img_last = (
+                self._tokenize_prompt_fast_text_only(
+                    num_views=3,
+                    norm_state=norm_state,
+                    delay_steps=delay_steps,
+                    task=task or self.default_task,
+                    tokens_per_view=64,
+                )
+            )
+            with self._infer_lock:
+                t0 = time.perf_counter()
+                pv_gpu, thw_gpu, grid_list = model.preprocess_views_gpu(
+                    raw_views, is_bgr=is_bgr, grid_h=16, grid_w=16, device=self.device
+                )
+                input_ids_gpu = input_ids_cpu.to(self.device, non_blocking=True)
+                attn_mask_gpu = attn_mask_cpu.to(self.device, non_blocking=True)
+                img_pos_gpu = img_pos_cpu.to(self.device, non_blocking=True)
+                state_gpu = state_t.to(device=self.device, dtype=self.dtype, non_blocking=True)
+                with torch.no_grad():
+                    norm_chunk = model.sample_actions(
+                        pv_gpu,
+                        thw_gpu,
+                        input_ids_gpu,
+                        attn_mask_gpu,
+                        state_gpu,
+                        valid_len=valid_len,
+                        img_pos_idx=img_pos_gpu,
+                        img_first=img_first,
+                        img_last=img_last,
+                        grid_list=grid_list,
+                        right_padded=True,
+                    )
                 torch.cuda.synchronize(self.device)
-            # Do NOT wrap InternVLAA15Optimized in torch.amp.autocast: Qwen3.5 VLM already holds
-            # native bf16 weights while the CUDA-Graphed Action Expert runs in native fp32, and
-            # autocast's ephemeral weight cache leaves dangling pointers across CUDA Graph replays.
-            with torch.no_grad():
-                norm_chunk = self.policy.predict_action_chunk(inputs)
-            if self.device.type == "cuda":
-                torch.cuda.synchronize(self.device)
-            infer_s = time.perf_counter() - t0
+                infer_s = time.perf_counter() - t0
+        else:
+            head = self._to_chw_float_tensor(images_rgb["head_right"])
+            left = self._to_chw_float_tensor(images_rgb["left_arm"])
+            right = self._to_chw_float_tensor(images_rgb["right_arm"])
+
+            sample: dict[str, Any] = {
+                f"{OBS_IMAGES}.image0": head,
+                f"{OBS_IMAGES}.image0_mask": True,
+                f"{OBS_IMAGES}.image1": left,
+                f"{OBS_IMAGES}.image1_mask": True,
+                f"{OBS_IMAGES}.image2": right,
+                f"{OBS_IMAGES}.image2_mask": True,
+                OBS_STATE: torch.from_numpy(np.asarray(future_state, dtype=np.float32)),
+                "task": task or self.default_task,
+                "vlash_delay_steps": torch.tensor(delay_steps, dtype=torch.long),
+            }
+            if self.enable_head_history:
+                if prev_head_frame is not None:
+                    prev_head = prev_head_frame
+                else:
+                    prev_head = self._head_history[0] if len(self._head_history) > 0 else head
+                sample[f"{OBS_IMAGES}.image3"] = prev_head
+                sample[f"{OBS_IMAGES}.image3_mask"] = True
+
+            sample = self.state_normalizer(sample)
+            sample = self.processor(sample)
+
+            inputs: dict[str, Any] = {}
+            for k, v in sample.items():
+                if not isinstance(v, torch.Tensor):
+                    continue
+                if k in ("observation.pixel_values", "observation.image_grid_thw"):
+                    inputs[k] = v.to(self.device)
+                elif v.dtype in (torch.int64, torch.int32, torch.bool):
+                    inputs[k] = v.unsqueeze(0).to(self.device)
+                else:
+                    inputs[k] = v.unsqueeze(0).to(device=self.device, dtype=self.dtype)
+
+            with self._infer_lock:
+                t0 = time.perf_counter()
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                with torch.no_grad():
+                    norm_chunk = self.policy.predict_action_chunk(inputs)
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                infer_s = time.perf_counter() - t0
 
         norm_np = norm_chunk[0, :, : self.action_dim].detach().float().cpu().numpy()
         unnorm_np = unnormalize_vector(norm_np, self.action_stats, mode=self.norm_mode)

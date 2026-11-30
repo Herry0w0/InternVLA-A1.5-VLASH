@@ -365,14 +365,28 @@ def torch_chunk_gated_delta_rule(
     decay_mask = ((g.unsqueeze(-1) - g.unsqueeze(-2)).tril().exp().float()).tril()
     attn = -((k_beta @ key.transpose(-1, -2)) * decay_mask).masked_fill(mask, 0)
     if chunk_size > 0 and (chunk_size & (chunk_size - 1)) == 0:
-        # Exact nilpotent doubling for strictly lower-triangular (I - A)^(-1) = prod_{k=0}^{log2(C)-1} (I + A^{2^k})
-        eye = torch.eye(chunk_size, dtype=attn.dtype, device=attn.device)
-        power = attn
-        attn = eye + power
-        steps = chunk_size.bit_length() - 2
-        for _ in range(steps):
-            power = power @ power
-            attn = attn @ (eye + power)
+        # Numerically stable block-Schur doubling for (I - A)^(-1) where A is strictly lower-triangular.
+        # Unlike nilpotent power doubling (I+A)(I+A^2)...(I+A^32), which overflows A^32 when keys are
+        # strongly aligned (e.g. visual tokens in real trained Qwen3.5 weights), every intermediate block
+        # is a true sub-inverse (I - A_sub)^(-1) of O(1) magnitude with zero LAPACK dependency.
+        shape_prefix = attn.shape[:-2]
+        inv = torch.ones(*shape_prefix, chunk_size, 1, 1, dtype=attn.dtype, device=attn.device)
+        b = 1
+        while b < chunk_size:
+            nb = chunk_size // (2 * b)
+            A_blk = attn.view(*shape_prefix, nb, 2, b, nb, 2, b)
+            A_diag = A_blk.diagonal(dim1=-6, dim2=-3)  # [..., 2, b, 2, b, nb]
+            A21 = A_diag[..., 1, :, 0, :, :].movedim(-1, -3)  # [..., nb, b, b]
+            inv_pair = inv.view(*shape_prefix, nb, 2, b, b)
+            inv1 = inv_pair[..., 0, :, :]
+            inv2 = inv_pair[..., 1, :, :]
+            off = inv2 @ A21 @ inv1
+            zero = torch.zeros_like(off)
+            top = torch.cat([inv1, zero], dim=-1)
+            bot = torch.cat([off, inv2], dim=-1)
+            inv = torch.cat([top, bot], dim=-2)
+            b *= 2
+        attn = inv.squeeze(-3)
     else:
         for i in range(1, chunk_size):
             row = attn[..., i, :i].clone()
