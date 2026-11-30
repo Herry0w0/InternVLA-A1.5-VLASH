@@ -4,7 +4,7 @@ set -euo pipefail
 # ============================================================================
 # InternVLA-A1.5 + VLASH 动态传送带翻包训练启动脚本（3 相机）
 # ============================================================================
-# 默认使用 4 卡 DDP（4 × BS=8 × grad_accum=4 = 全局 BS=128，对齐官方 Table 1 Posttrain，~15.3 epochs）：
+# 默认使用 4 卡 DDP（4 × BS=8 × grad_accum=4 = 全局 BS=128，对齐官方 Table 1 Posttrain，15000 步 ≈ 25.55 epochs）：
 #   bash launch/parcel_flip/train_internvla_a15_vlash_conveyor.sh
 # 如需指定其他空闲卡或覆盖参数：
 #   CUDA_VISIBLE_DEVICES=0,1,2,3 NUM_PROCESSES=4 \
