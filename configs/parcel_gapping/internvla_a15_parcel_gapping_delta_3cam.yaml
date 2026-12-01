@@ -1,0 +1,148 @@
+# ============================================================================
+# InternVLA-A1.5 包裹拉距（Parcel Gapping）训练配置（16 维 Delta + 3 相机 + 同步模式）
+# ============================================================================
+# 维度顺序（与 InternVLA-A1.5 预训练双臂先验完全对齐，左臂在前、右臂在后）：
+#   left_arm(7) [0:7] + left_gripper(1) [7:8] + right_arm(7) [8:15] + right_gripper(1) [15:16]
+# 数据集路径: /mnt/data3/jiangxirui/parcel_gapping_internvla_lerobot_v3_rel30
+#             (50 episodes, 31,067 frames @ 30Hz, 100% 传感器 s_t 相对动作 stats.json)
+# 模型权重:   /mnt/data3/InternVLA-A1.5-base + /mnt/data3/Wan2.2-TI2V-5B
+#             + /mnt/data3/Qwen3.5-2B + /mnt/data3/fast_tokenizer
+# ============================================================================
+
+dataset:
+  type: internvla_a1_5
+  repo_id: local/parcel_gapping
+  root: /mnt/data3/jiangxirui/parcel_gapping_internvla_lerobot_v3_rel30
+  episodes: null
+  video_backend: pyav
+  use_imagenet_stats: false
+  use_external_stats: false
+  action_mode: delta              # 相对当前传感器状态 s_t 的 30 步块增量（夹爪 [7, 15] 保持绝对值）
+  norm_mode: mean_std             # 与 InternVLA-A1.5-base 预训练保持一致（stats.json 已按 100% s_t 重算）
+  state_dropout_prob: 0.1         # 训练期 10% 随机丢弃本体状态，提升视觉泛化能力
+
+  # ---- 空间分辨率与 3 路相机输入（head_right / left_arm / right_arm）----
+  height: 224
+  width: 224
+  video_height: 224
+  video_width: 224
+  num_video_frames: 4
+  chunk_size: 30
+  max_state_dim: 32
+  max_action_dim: 32
+  max_prompt_length: 650
+  tokenize_state: true
+  use_fast_action_tokens: true
+  eval_output_tag: "<Action>"     # 与无 subtask 时的训练提示词 "; Output: <Action>" 严格一致
+  vlm_model_name_or_path: /mnt/data3/Qwen3.5-2B
+  fast_tokenizer_path: /mnt/data3/fast_tokenizer
+
+  # ---- 同步训练模式（关闭 VLASH 时移与头部历史帧）----
+  vlash_enabled: false
+  vlash_condition_on_delay: false # 关闭显式 "; Delay: <δ>" 注入，与同步推理提示词保持一致
+  vlash_use_state_ground_truth: true
+  enable_head_history: false      # 沿用标准 3 路相机（head_right / left_arm / right_arm）
+  head_camera_key: observation.images.head_right
+  letterbox_pad_px: 28            # 3 路 Galbot 相机均为 4:3 (640x480 -> 224x168 + 上下各 28px)
+
+  # ---- 温和光度增强（禁用 contrast 与 affine，避免破坏 28px 黑边与空间标定）----
+  image_transforms:
+    enable: true
+    max_num_transforms: 2
+    random_order: false
+    tfs:
+      brightness:
+        type: ColorJitter
+        weight: 1.0
+        kwargs:
+          brightness: [0.85, 1.15]
+      saturation:
+        type: ColorJitter
+        weight: 1.0
+        kwargs:
+          saturation: [0.8, 1.2]
+      hue:
+        type: ColorJitter
+        weight: 1.0
+        kwargs:
+          hue: [-0.03, 0.03]
+      sharpness:
+        type: SharpnessJitter
+        weight: 0.5
+        kwargs:
+          sharpness: [0.7, 1.3]
+
+policy:
+  type: internvla_a1_5
+  repo_id: local/internvla_a15_parcel_gapping
+  pretrained_path: /mnt/data3/InternVLA-A1.5-base
+  vlm_model_name_or_path: /mnt/data3/Qwen3.5-2B
+  push_to_hub: false
+
+  # ---- 模型与动作空间 ----
+  dtype: bfloat16
+  image_resolution: [224, 224]
+  chunk_size: 30
+  n_action_steps: 30
+  max_state_dim: 32
+  max_action_dim: 32
+  num_inference_steps: 10
+  gradient_checkpointing: true    # 同时对 Qwen3.5、Action Expert 与 WAN2.2 DiT blocks 生效，防 OOM
+  use_sdpa: false                 # 与官方启动脚本保持一致，确保 bf16 下 -2.38e38 浮点 mask 数值稳定
+
+  # ---- 动作 Loss 掩码（屏蔽尾部填充步 + 降低 16..31 维补零通道稀释）----
+  mask_action_pad: true           # 屏蔽 episode 尾部重复 clamp 的 action_is_pad 时间步
+  padded_action_dim_weight: 0.1   # 实维 [0:16] 权重 1.0，补零维 [16:32] 保留 0.1 弱锚定防止 ODE 漂移
+
+  # ---- 冻结与监督分支（Action + FAST VQA + WAN2.2 完整三分支）----
+  freeze_vision_encoder: false
+  train_expert_only: false
+  enable_vqa_loss: true
+  lambda_vqa: 1.0
+  tokenize_state: true
+  knowledge_insulation: false
+
+  # ---- WAN2.2-5B 潜空间前瞻联合监督（推理时丢弃 WAN2.2）----
+  wan_checkpoint_path: /mnt/data3/Wan2.2-TI2V-5B
+  wan_config_path: /mnt/data3/Wan2.2-TI2V-5B
+  vae_path: /mnt/data3/Wan2.2-TI2V-5B/Wan2.2_VAE.pth
+  video_precision: bfloat16
+  freeze_wan_dit: true
+  num_video_frames: 4
+  video_height: 224
+  video_width: 224
+  video_loss_weight: 1.0
+  video_loss_only: false
+  action_loss_only: false
+  freeze_learnable_tokens: false
+  num_learnable_tokens: 50
+
+  # ---- 优化器与学习率调度（4 卡 × BS=8 × grad_accum=2 = 全局 BS=64，~10.30 epochs，~4.8h）----
+  optimizer_lr: 5.0e-5
+  optimizer_betas: [0.9, 0.95]
+  optimizer_eps: 1.0e-8
+  optimizer_weight_decay: 0.01
+  optimizer_grad_clip_norm: 1.0
+  scheduler_warmup_steps: 300     # 6.0% 总步数（~0.62 epoch），平滑预热后进入余弦衰减
+  scheduler_decay_steps: 5000     # 与 steps 对齐：5000 × 64 / 31067 ≈ 10.30 epochs
+  scheduler_decay_lr: 5.0e-6
+
+output_dir: /mnt/data3/jiangxirui/train_outputs/internvla_a15_parcel_gapping
+job_name: internvla_a15_parcel_gapping_delta_3cam
+
+seed: 42
+batch_size: 8                     # 单卡 micro-batch=8（显存约 65/85 GB，留足 ~20GB 安全余量）
+gradient_accumulation_steps: 2    # 4 卡 × 8 × 2 = 64 全局 Batch Size（1 epoch ≈ 485.4 步）
+num_workers: 8
+steps: 5000                       # 5000 优化器步 × 64 = 320,000 样本 ≈ 10.30 epochs（预计 ~4.8 小时）
+log_freq: 25
+# 注意: lerobot_train.py 当前不包含在线评估循环，离线开环评估请使用 tests/openloop_internvla_a1_5.py
+save_freq: 1000                   # 每 ~2.06 epoch 保存一次 ckpt（1000/2000/3000/4000/5000，共 5 个）
+save_checkpoint: true
+use_policy_training_preset: true
+
+wandb:
+  enable: true
+  backend: swanlab
+  project: internvla-a15-parcel-gapping
+  mode: online
